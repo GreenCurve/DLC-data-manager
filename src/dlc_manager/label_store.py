@@ -113,6 +113,16 @@ from deeplabcut.utils import auxiliaryfunctions
 from . import extraction_config as extraction_config_module
 from . import manifest as manifest_module
 
+import csv
+import json
+import math
+from pathlib import Path
+ 
+import cv2
+import numpy as np
+from mutagen import MutagenError
+from mutagen.mp4 import MP4
+
 
 # Recognized video file extensions when extract_frames_for_video() is given
 # a folder instead of a single video (matched case-insensitively).
@@ -120,6 +130,9 @@ VIDEO_EXTENSIONS = {
     ".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv",
     ".m4v", ".mpg", ".mpeg", ".webm", ".asf",
 }
+
+# name of the metadata field we define on mp4 files
+TRIALS_METADATA_KEY = "----:com.myproject:trials"
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -208,19 +221,222 @@ def _find_videos_in_folder(folder_path):
     )
 
 
+# ───────────────────────── trial-interval helpers ─────────────────────────
+ 
+def _read_trial_intervals(video_path):
+    """Raw interval list from the video's metadata, or None if the field is absent
+    (or the file is not an MP4-family container, which cannot carry it)."""
+    try:
+        tags = MP4(str(video_path)).tags
+    except MutagenError:
+        return None
+    if not tags or TRIALS_METADATA_KEY not in tags:
+        return None
+    try:
+        return json.loads(bytes(tags[TRIALS_METADATA_KEY][0]).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(
+            f"{Path(video_path).name}: trial metadata is present but is not valid JSON ({exc})"
+        ) from exc
+ 
+ 
+def _video_fps_and_frames(video_path):
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        nframes = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        cap.release()
+    if not fps or fps <= 0 or nframes <= 0:
+        raise RuntimeError(f"Could not read fps / frame count from {video_path}")
+    return fps, nframes
+ 
+ 
+def _validate_intervals(raw, duration, fps, label):
+    """Return [(start_s, end_s), ...] or raise ValueError if anything makes no sense."""
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(
+            f"{label}: trial metadata must be a non-empty list of [start, end] pairs, got {raw!r}"
+        )
+    out = []
+    for i, item in enumerate(raw):
+        ok = (
+            isinstance(item, (list, tuple)) and len(item) == 2
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                    and math.isfinite(x) for x in item)
+        )
+        if not ok:
+            raise ValueError(f"{label}: interval #{i} is not a [start, end] pair of numbers: {item!r}")
+        s, e = float(item[0]), float(item[1])
+        if s < 0:
+            raise ValueError(f"{label}: interval #{i} starts before 0 s: ({s}, {e})")
+        if e <= s:
+            raise ValueError(
+                f"{label}: interval #{i} has end <= start: ({s}, {e}) "
+                f"(end must be strictly greater than start)"
+            )
+        if e > duration + 1.0 / fps:  # one frame of slack for rounding
+            raise ValueError(
+                f"{label}: interval #{i} ({s}, {e}) ends after the video does ({duration:.2f} s)"
+            )
+        out.append((s, e))
+    return out
+ 
+ 
+def _intervals_to_frame_set(intervals, fps, nframes, label):
+    """Sorted array of UNIQUE frame indices covered by the intervals.
+    Frame i is inside [s, e) when s <= i/fps < e; overlaps are counted once."""
+    chunks = []
+    for i, (s, e) in enumerate(intervals):
+        a = math.ceil(s * fps - 1e-6)
+        b = min(math.ceil(e * fps - 1e-6), nframes)  # exclusive
+        if b <= a:
+            raise ValueError(
+                f"{label}: interval #{i} ({s} s to {e} s) contains no frames at {fps:.3f} fps"
+            )
+        chunks.append(np.arange(a, b))
+    return np.unique(np.concatenate(chunks))
+ 
+ 
+def _resolve_frame_set(video_path):
+    """Resolve the extraction range for a video.
+
+    Returns (frame_set, intervals, source):
+        - metadata present: (array of frame indices, [(start_s, end_s), ...], "metadata")
+        - no metadata:      (None, [(0.0, duration_s)], "full_video") -> use the whole video
+    """
+    label = Path(video_path).name
+    raw = _read_trial_intervals(video_path)
+    fps, nframes = _video_fps_and_frames(video_path)
+    if raw is None:
+        return None, [(0.0, nframes / fps)], "full_video"
+    intervals = _validate_intervals(raw, nframes / fps, fps, label)
+    frame_set = _intervals_to_frame_set(intervals, fps, nframes, label)
+    print(f"⏱  {label}: {len(intervals)} interval(s) -> {len(frame_set)} unique frames")
+    return frame_set, intervals, "metadata"
+
+
+TIMESTAMPS_FILENAME = "timestamps.csv"
+
+
+def _write_timestamps_csv(frames_dir, intervals, source):
+    """Write the extraction range actually used into
+    <frames_dir>/timestamps.csv: one row per interval, in seconds."""
+    path = Path(frames_dir) / TIMESTAMPS_FILENAME
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["start_s", "end_s", "source"])
+        for s, e in intervals:
+            writer.writerow([f"{s:.6f}", f"{e:.6f}", source])
+    return path
+ 
+ 
+# ───────────────────── frame selection + writing (custom path) ─────────────────────
+ 
+def _iter_frames(cap, indices):
+    """Yield (index, frame) for ascending frame indices; seeks only across gaps."""
+    last = None
+    for idx in indices:
+        idx = int(idx)
+        if last is None or idx != last + 1:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, frame = cap.read()
+        if not ok:
+            last = None
+            continue
+        last = idx
+        yield idx, frame
+ 
+ 
+def _kmeans_pick(cap, frame_set, k, step=1, resizewidth=30):
+    """One frame per k-means cluster, clustering small grayscale thumbnails of the set
+    (mirrors DLC's defaults: step=1, resizewidth=30, grayscale)."""
+    from sklearn.cluster import MiniBatchKMeans
+ 
+    kept, feats = [], []
+    for idx, frame in _iter_frames(cap, frame_set[::step]):
+        h, w = frame.shape[:2]
+        small = cv2.resize(frame, (resizewidth, max(1, round(h * resizewidth / w))),
+                           interpolation=cv2.INTER_AREA)
+        feats.append(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).ravel())
+        kept.append(idx)
+    if not kept:
+        raise RuntimeError("Could not read any frames for k-means selection")
+ 
+    X = np.asarray(feats, dtype=np.float32)
+    k = min(k, len(kept))
+    km = MiniBatchKMeans(n_clusters=k, n_init=3).fit(X)
+    picks = []
+    for c in range(k):
+        members = np.flatnonzero(km.labels_ == c)
+        if members.size:  # frame closest to the cluster centre
+            dist = np.linalg.norm(X[members] - km.cluster_centers_[c], axis=1)
+            picks.append(kept[members[dist.argmin()]])
+    return np.array(sorted(set(picks)))
+ 
+ 
+def _extract_frames_from_set(video_path, frames_dir, frame_set, numframes2pick, algo):
+    """Pick `numframes2pick` frames from `frame_set` and save them as DLC-style
+    img<zero-padded index>.png files. Returns the number of images written."""
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        nframes = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if numframes2pick >= len(frame_set):
+            print(f"   set has only {len(frame_set)} frame(s) <= numframes2pick={numframes2pick}; "
+                  f"extracting all of them")
+            picks = frame_set
+        elif algo == "uniform":
+            # evenly spaced over the pooled, de-duplicated set
+            sel = np.unique(np.linspace(0, len(frame_set) - 1, numframes2pick).astype(int))
+            picks = frame_set[sel]
+        else:  # "kmeans" (algo is validated by the caller)
+            picks = _kmeans_pick(cap, frame_set, numframes2pick)
+ 
+        indexlength = int(np.ceil(np.log10(nframes)))  # same padding rule as DLC
+        saved = 0
+        for idx, frame in _iter_frames(cap, picks):
+            if cv2.imwrite(str(frames_dir / f"img{str(idx).zfill(indexlength)}.png"), frame):
+                saved += 1
+    finally:
+        cap.release()
+ 
+    if saved == 0:
+        raise RuntimeError(f"No frames could be read/written for {video_path}")
+    if saved < len(picks):
+        print(f"   warning: only {saved} of {len(picks)} selected frames could be read")
+    return saved
+ 
+ 
+# ───────────────────────────── the function itself ─────────────────────────────
+ 
 def extract_frames_for_video(store_path, video_path, config_name="default", folder_name=None, overwrite=False):
     """Extract frames for one (video, extraction_config) call into its own
     nested mini-project:
-
+ 
         labeled-data/<folder_id>/
             config.yaml
             labeled-data/<video_stem>/*.png
-
+ 
     Every call creates a NEW folder instance — this is intentionally not
     idempotent. Even calling it twice with the identical video and the
     identical config_name produces two separate frame sets, because you may
     want repeated kmeans/uniform passes over the same source to sample
     different frames.
+ 
+    Extraction range:
+        - `start` / `stop` in the extraction config are IGNORED.
+        - If the video carries trial metadata (list of (start_s, end_s) written
+          by embed_trials.py), frames are drawn from the union of those
+          intervals (overlaps counted once). Intervals with end <= start,
+          negative starts, intervals past the end of the video, or intervals
+          containing no frames raise ValueError before anything is created.
+          Interval extraction needs mode="automatic" and algo "uniform" or
+          "kmeans".
+        - No metadata: the whole video is used (deeplabcut.extract_frames()).
+        - Either way, the range actually used is written to
+          labeled-data/<folder_id>/labeled-data/<video_stem>/timestamps.csv
+          (columns start_s, end_s, source). source is "metadata" for trial
+          intervals, or "full_video" for a single 0 -> duration row.
 
     video_path may also be a FOLDER. In that case this recurses through the
     folder (including subfolders), finds every file whose extension is in
@@ -230,7 +446,7 @@ def extract_frames_for_video(store_path, video_path, config_name="default", fold
     folder_id) — pass folder_name only when video_path is a single file.
     Returns a dict of {video_path: config.yaml path} instead of a single
     path in this case.
-
+ 
     folder_name:
         - Omitted (default): folder_id auto-increments off
           "<video_stem>__<config_name>" — first call gets that exact name,
@@ -239,13 +455,13 @@ def extract_frames_for_video(store_path, video_path, config_name="default", fold
         - Given: used as the exact folder_id. If it already exists, raises
           FileExistsError unless overwrite=True (which deletes and
           replaces that folder's contents).
-
+ 
     Records the result in manifest.yaml under its (possibly auto-generated)
     folder_id. Returns the new project's config.yaml path.
     """
     store_path = Path(store_path).resolve()
     input_path = Path(video_path).resolve()
-
+ 
     if input_path.is_dir():
         if folder_name is not None:
             raise ValueError(
@@ -267,15 +483,32 @@ def extract_frames_for_video(store_path, video_path, config_name="default", fold
                 store_path, vf, config_name=config_name, overwrite=overwrite
             )
         return results
-
+ 
     video_path = str(input_path)
     if not Path(video_path).is_file():
         raise FileNotFoundError(f"Video not found: {video_path}")
-
+ 
     ex_cfg = extraction_config_module.load_extraction_config(store_path, config_name)
     video_stem = Path(video_path).stem
     base_id = folder_id_for(video_path, ex_cfg.name)
-
+ 
+    # Extraction range: trial intervals from the video's metadata, else the whole video.
+    # Resolved and validated BEFORE any folder is touched, so bad metadata fails cleanly
+    # (and never triggers the overwrite=True rmtree below).
+    frame_set, range_intervals, range_source = _resolve_frame_set(video_path)
+    if frame_set is not None:
+        if ex_cfg.mode != "automatic":
+            raise ValueError(
+                f"{Path(video_path).name} has trial intervals in its metadata, which only work "
+                f"with mode='automatic' (config {ex_cfg.name!r} uses mode={ex_cfg.mode!r}); "
+                f"manual labeling can't be restricted to intervals."
+            )
+        if ex_cfg.algo not in ("uniform", "kmeans"):
+            raise ValueError(
+                f"Interval extraction supports algo 'uniform' or 'kmeans', "
+                f"got {ex_cfg.algo!r} in config {ex_cfg.name!r}."
+            )
+ 
     if folder_name is not None:
         folder_id = folder_name
         project_dir = store_path / "labeled-data" / folder_id
@@ -292,32 +525,40 @@ def extract_frames_for_video(store_path, video_path, config_name="default", fold
         # duplicate (video, config) calls can never collide.
         folder_id = _next_available_folder_id(store_path, base_id)
         project_dir = store_path / "labeled-data" / folder_id
-
+ 
     frames_dir = project_dir / "labeled-data" / video_stem
     project_config_path = project_dir / "config.yaml"
-
+ 
     crop_entry = _video_crop_entry(video_path)
     project_dir.mkdir(parents=True, exist_ok=True)
-
+ 
     cfg, _ = auxiliaryfunctions.create_config_template()
     cfg["project_path"] = str(project_dir)
     cfg["video_sets"] = {video_path: crop_entry}
     cfg["engine"] = ex_cfg.engine
     cfg["numframes2pick"] = ex_cfg.numframes2pick
-    cfg["start"] = ex_cfg.start
-    cfg["stop"] = ex_cfg.stop
+    cfg["start"] = 0   # extraction-config start/stop are ignored: range comes from
+    cfg["stop"] = 1    # the video's metadata, or is the whole video
     cfg["date"] = _date.today().strftime("%b%d")
     auxiliaryfunctions.write_config(str(project_config_path), cfg)
-
-    deeplabcut.extract_frames(
-        str(project_config_path),
-        mode=ex_cfg.mode,
-        algo=ex_cfg.algo,
-        userfeedback=ex_cfg.userfeedback,
-    )
-
+ 
+    if frame_set is None:
+        # No metadata: whole video, handled by DLC as before
+        deeplabcut.extract_frames(
+            str(project_config_path),
+            mode=ex_cfg.mode,
+            algo=ex_cfg.algo,
+            userfeedback=ex_cfg.userfeedback,
+        )
+    else:
+        # Metadata present: select from the piecewise interval set ourselves
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        _extract_frames_from_set(video_path, frames_dir, frame_set, ex_cfg.numframes2pick, ex_cfg.algo)
+ 
     if not frames_dir.is_dir():
         raise RuntimeError(f"DLC did not produce the expected frames dir: {frames_dir}")
+
+    _write_timestamps_csv(frames_dir, range_intervals, range_source)
 
     manifest_module._record_extraction(store_path, folder_id, video_path, video_stem, ex_cfg, frames_dir, project_config_path)
     frame_count = sum(1 for p in frames_dir.iterdir() if p.suffix == ".png")
