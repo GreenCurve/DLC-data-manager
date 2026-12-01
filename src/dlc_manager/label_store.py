@@ -659,4 +659,12 @@ def label_frames_for(store_path, folder_id, multiple=False):
     # napari.run() enters napari's own event loop and simply returns once you
     # close the window, so labeling actually gets to happen first.
     import napari
+    from napari.layers import Points
+    viewer = napari.current_viewer()
+    points_layers = [l for l in viewer.layers if isinstance(l, Points)]
+    for pl in points_layers:
+        if pl.features['id'].isna().sum() > 0:
+            f = pl.features.copy()
+            f["id"] = f["id"].fillna("").astype(str)
+            pl.features = f
     napari.run()
