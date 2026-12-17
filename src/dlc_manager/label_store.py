@@ -252,6 +252,9 @@ def _load_intervals(intervals):
             df[col] = pd.to_numeric(df[col])
         except (ValueError, TypeError) as e:
             raise ValueError(f"Non-numeric value in intervals column '{col}': {e}") from e
+    bad = df[df[["start", "end"]].isna().any(axis=1) | (df["start"] < 0) | (df["end"] <= df["start"])]
+    if not bad.empty:
+        raise ValueError(f"Invalid interval rows (need 0 <= start < end):\n{bad}")
     return df.reset_index(drop=True)
 
 
@@ -279,7 +282,39 @@ def _rows_for_video(df, video_path):
 
 def extract_frames_for_video(store_path, video_path, config_name="default", folder_name=None,
                              overwrite=False, intervals=None, intervals_unit="seconds"):
-    """...(existing docstring)...
+    """Extract frames for one (video, extraction_config) call into its own
+    nested mini-project:
+
+        labeled-data/<folder_id>/
+            config.yaml
+            labeled-data/<video_stem>/*.png
+
+    Every call creates a NEW folder instance — this is intentionally not
+    idempotent. Even calling it twice with the identical video and the
+    identical config_name produces two separate frame sets, because you may
+    want repeated kmeans/uniform passes over the same source to sample
+    different frames.
+
+    video_path may also be a FOLDER. In that case this recurses through the
+    folder (including subfolders), finds every file whose extension is in
+    VIDEO_EXTENSIONS, and calls extract_frames_for_video() on each one in
+    turn with the same config_name/overwrite. folder_name can't be combined
+    with a folder input (each discovered video needs its own auto-generated
+    folder_id) — pass folder_name only when video_path is a single file.
+    Returns a dict of {video_path: config.yaml path} instead of a single
+    path in this case.
+
+    folder_name:
+        - Omitted (default): folder_id auto-increments off
+          "<video_stem>__<config_name>" — first call gets that exact name,
+          later calls get "..._2", "..._3", etc. (first free name under
+          labeled-data/).
+        - Given: used as the exact folder_id. If it already exists, raises
+          FileExistsError unless overwrite=True (which deletes and
+          replaces that folder's contents).
+
+    Records the result in manifest.yaml under its (possibly auto-generated)
+    folder_id. Returns the new project's config.yaml path.
 
     intervals: optional CSV path (columns: video,start,end) or DataFrame.
         If a row matches the video (full path, then file name, then stem),
@@ -302,10 +337,18 @@ def extract_frames_for_video(store_path, video_path, config_name="default", fold
 
     if input_path.is_dir():
         if folder_name is not None:
-            raise ValueError(...)  # unchanged
+            raise ValueError(
+                "folder_name can't be used when video_path points to a folder — "
+                "each video found inside needs its own auto-generated folder_id. "
+                "Omit folder_name (or call extract_frames_for_video() per file "
+                "if you need explicit names)."
+            )
         video_files = _find_videos_in_folder(input_path)
         if not video_files:
-            raise FileNotFoundError(...)  # unchanged
+            raise FileNotFoundError(
+                f"No video files (looked for {sorted(VIDEO_EXTENSIONS)}) found "
+                f"under folder: {input_path}"
+            )
         results = {}
         for vf in video_files:
             print(f"📁 {vf.relative_to(input_path)}")
@@ -350,8 +393,38 @@ def extract_frames_for_video(store_path, video_path, config_name="default", fold
             # point the rows at this exact file so DLC's own matching is trivial/unambiguous
             video_intervals = rows.assign(video=video_path).reset_index(drop=True)
 
-    # ... folder_name / _next_available_folder_id block unchanged ...
-    # ... crop_entry, cfg template, write_config unchanged ...
+    if folder_name is not None:
+        folder_id = folder_name
+        project_dir = store_path / "labeled-data" / folder_id
+        if project_dir.exists():
+            if not overwrite:
+                raise FileExistsError(
+                    f"labeled-data/{folder_id} already exists. Pass overwrite=True "
+                    f"to replace it, pick a different folder_name, or omit "
+                    f"folder_name to auto-generate a fresh one."
+                )
+            shutil.rmtree(project_dir)
+    else:
+        # Always a brand-new folder — never reuses an existing one, so
+        # duplicate (video, config) calls can never collide.
+        folder_id = _next_available_folder_id(store_path, base_id)
+        project_dir = store_path / "labeled-data" / folder_id
+
+    frames_dir = project_dir / "labeled-data" / video_stem
+    project_config_path = project_dir / "config.yaml"
+
+    crop_entry = _video_crop_entry(video_path)
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg, _ = auxiliaryfunctions.create_config_template()
+    cfg["project_path"] = str(project_dir)
+    cfg["video_sets"] = {video_path: crop_entry}
+    cfg["engine"] = ex_cfg.engine
+    cfg["numframes2pick"] = ex_cfg.numframes2pick
+    cfg["start"] = ex_cfg.start
+    cfg["stop"] = ex_cfg.stop
+    cfg["date"] = _date.today().strftime("%b%d")
+    auxiliaryfunctions.write_config(str(project_config_path), cfg)
 
     extract_kwargs = {}
     manifest_kwargs = {}
