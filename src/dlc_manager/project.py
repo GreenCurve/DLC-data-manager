@@ -225,9 +225,11 @@ class DataProject:
     # frames_store: extraction + labeling (label_store.py)
     # ---------------------------------------------------------------
 
-    def extract_frames_for_video(self, video_path, config_name="default", folder_name=None, overwrite=False):
+    def extract_frames_for_video(self, video_path, config_name="default", folder_name=None,
+                             overwrite=False, intervals=None, intervals_unit="seconds"):
         return label_store_module.extract_frames_for_video(
-            self.store, video_path, config_name=config_name, folder_name=folder_name, overwrite=overwrite
+            self.store, video_path, config_name=config_name, folder_name=folder_name,
+            overwrite=overwrite, intervals=intervals, intervals_unit=intervals_unit,
         )
 
     def init_labeling_config(self, folder_id, scorer, bodyparts, skeleton, task=None, **overrides):

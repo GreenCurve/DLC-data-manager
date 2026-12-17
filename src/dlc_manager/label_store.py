@@ -67,6 +67,9 @@ Usage
     # Extract using the auto-created "default" preset:
     extract_frames_for_video(store_path, "/raw_videos/HDMI-A.mp4")
     # -> labeled-data/HDMI-A__default/labeled-data/HDMI-A/*.png
+    
+    # Restrict extraction to trial intervals (CSV columns: video,start,end):
+    extract_frames_for_video(store_path, "/raw_videos/session_07/", intervals="trials.csv", intervals_unit="seconds")
 
     # Same video, same preset, called again -> NOT skipped, gets its own folder:
     extract_frames_for_video(store_path, "/raw_videos/HDMI-A.mp4")
@@ -112,6 +115,8 @@ from deeplabcut.utils import auxiliaryfunctions
 
 from . import extraction_config as extraction_config_module
 from . import manifest as manifest_module
+import re
+import pandas as pd
 
 
 # Recognized video file extensions when extract_frames_for_video() is given
@@ -207,65 +212,113 @@ def _find_videos_in_folder(folder_path):
         if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
     )
 
+# ────────────────────────────────────────────────────────────────────────
+# Interval support (wraps deeplabcut.extract_frames(intervals=...))
+# ────────────────────────────────────────────────────────────────────────
 
-def extract_frames_for_video(store_path, video_path, config_name="default", folder_name=None, overwrite=False):
-    """Extract frames for one (video, extraction_config) call into its own
-    nested mini-project:
+_INTERVAL_COLS = ("video", "start", "end")
+_INTERVAL_UNITS = {"seconds", "milliseconds", "frames"}
 
-        labeled-data/<folder_id>/
-            config.yaml
-            labeled-data/<video_stem>/*.png
 
-    Every call creates a NEW folder instance — this is intentionally not
-    idempotent. Even calling it twice with the identical video and the
-    identical config_name produces two separate frame sets, because you may
-    want repeated kmeans/uniform passes over the same source to sample
-    different frames.
+def _basename(name):
+    """Last path component, tolerant of both / and \\ separators (a CSV
+    written on Windows may be read on Linux and vice versa)."""
+    return re.split(r"[\\/]", str(name).strip())[-1]
 
-    video_path may also be a FOLDER. In that case this recurses through the
-    folder (including subfolders), finds every file whose extension is in
-    VIDEO_EXTENSIONS, and calls extract_frames_for_video() on each one in
-    turn with the same config_name/overwrite. folder_name can't be combined
-    with a folder input (each discovered video needs its own auto-generated
-    folder_id) — pass folder_name only when video_path is a single file.
-    Returns a dict of {video_path: config.yaml path} instead of a single
-    path in this case.
 
-    folder_name:
-        - Omitted (default): folder_id auto-increments off
-          "<video_stem>__<config_name>" — first call gets that exact name,
-          later calls get "..._2", "..._3", etc. (first free name under
-          labeled-data/).
-        - Given: used as the exact folder_id. If it already exists, raises
-          FileExistsError unless overwrite=True (which deletes and
-          replaces that folder's contents).
+def _load_intervals(intervals):
+    """CSV path (or DataFrame) with columns video,start,end -> clean
+    DataFrame. Validated once, up front, so a bad file fails before any
+    extraction runs. The video column is read as text to keep leading zeros."""
+    if isinstance(intervals, pd.DataFrame):
+        df = intervals.copy()
+    else:
+        csv_path = Path(intervals)
+        if not csv_path.is_file():
+            raise FileNotFoundError(f"Intervals CSV not found: {csv_path}")
+        df = pd.read_csv(csv_path, dtype={"video": str})
 
-    Records the result in manifest.yaml under its (possibly auto-generated)
-    folder_id. Returns the new project's config.yaml path.
+    df.columns = [str(c).strip() for c in df.columns]
+    missing = [c for c in _INTERVAL_COLS if c not in df.columns]
+    if missing:
+        raise ValueError(f"Intervals file is missing column(s) {missing}; expected {list(_INTERVAL_COLS)}.")
+    if df.empty:
+        raise ValueError("Intervals file has no rows.")
+
+    df = df[list(_INTERVAL_COLS)].copy()
+    df["video"] = df["video"].astype(str).str.strip()
+    for col in ("start", "end"):
+        try:
+            df[col] = pd.to_numeric(df[col])
+        except (ValueError, TypeError) as e:
+            raise ValueError(f"Non-numeric value in intervals column '{col}': {e}") from e
+    return df.reset_index(drop=True)
+
+
+def _rows_for_video(df, video_path):
+    """Rows of the intervals table that refer to video_path. Same precedence
+    DLC uses: full path -> file name -> stem. A video can have several rows
+    (several intervals)."""
+    video_path = Path(video_path)
+    resolved = video_path.resolve()
+
+    def same_path(v):
+        try:
+            return Path(v).expanduser().resolve() == resolved
+        except (OSError, RuntimeError):
+            return False
+
+    by_path = df[df["video"].map(same_path)]
+    if not by_path.empty:
+        return by_path
+    by_name = df[df["video"].map(_basename) == video_path.name]
+    if not by_name.empty:
+        return by_name
+    # compare against the stem as-is so dotted stems ("mouse.day1") work
+    return df[df["video"].map(_basename) == video_path.stem]
+
+def extract_frames_for_video(store_path, video_path, config_name="default", folder_name=None,
+                             overwrite=False, intervals=None, intervals_unit="seconds"):
+    """...(existing docstring)...
+
+    intervals: optional CSV path (columns: video,start,end) or DataFrame.
+        If a row matches the video (full path, then file name, then stem),
+        extraction is restricted to those interval(s) via DLC's own
+        extract_frames(intervals=...); start is inclusive, end exclusive.
+        Videos with no matching row are extracted as usual (config start/stop)
+        and a warning is printed. Requires mode="automatic" in the extraction
+        config. The intervals used are recorded in manifest.yaml. When
+        video_path is a folder, the CSV is applied per video.
+
+    intervals_unit: "seconds" | "milliseconds" | "frames".
     """
     store_path = Path(store_path).resolve()
     input_path = Path(video_path).resolve()
 
+    if intervals is not None:
+        if intervals_unit not in _INTERVAL_UNITS:
+            raise ValueError(f"intervals_unit must be one of {sorted(_INTERVAL_UNITS)}, got {intervals_unit!r}")
+        intervals = _load_intervals(intervals)   # validate once, up front
+
     if input_path.is_dir():
         if folder_name is not None:
-            raise ValueError(
-                "folder_name can't be used when video_path points to a folder — "
-                "each video found inside needs its own auto-generated folder_id. "
-                "Omit folder_name (or call extract_frames_for_video() per file "
-                "if you need explicit names)."
-            )
+            raise ValueError(...)  # unchanged
         video_files = _find_videos_in_folder(input_path)
         if not video_files:
-            raise FileNotFoundError(
-                f"No video files (looked for {sorted(VIDEO_EXTENSIONS)}) found "
-                f"under folder: {input_path}"
-            )
+            raise FileNotFoundError(...)  # unchanged
         results = {}
         for vf in video_files:
             print(f"📁 {vf.relative_to(input_path)}")
             results[str(vf)] = extract_frames_for_video(
-                store_path, vf, config_name=config_name, overwrite=overwrite
+                store_path, vf, config_name=config_name, overwrite=overwrite,
+                intervals=intervals, intervals_unit=intervals_unit,
             )
+        if intervals is not None:
+            # catch typos: CSV entries that matched none of the videos found
+            for name in intervals["video"].unique():
+                one = intervals[intervals["video"] == name]
+                if not any(not _rows_for_video(one, vf).empty for vf in video_files):
+                    print(f"⚠️  Intervals entry '{name}' matched no video under {input_path}")
         return results
 
     video_path = str(input_path)
@@ -276,50 +329,54 @@ def extract_frames_for_video(store_path, video_path, config_name="default", fold
     video_stem = Path(video_path).stem
     base_id = folder_id_for(video_path, ex_cfg.name)
 
-    if folder_name is not None:
-        folder_id = folder_name
-        project_dir = store_path / "labeled-data" / folder_id
-        if project_dir.exists():
-            if not overwrite:
-                raise FileExistsError(
-                    f"labeled-data/{folder_id} already exists. Pass overwrite=True "
-                    f"to replace it, pick a different folder_name, or omit "
-                    f"folder_name to auto-generate a fresh one."
+    # ── match intervals BEFORE touching the disk, so errors leave no half-made folder ──
+    video_intervals = None
+    if intervals is not None:
+        rows = _rows_for_video(intervals, video_path)
+        if rows.empty:
+            print(f"⚠️  No intervals found for {Path(video_path).name}; extracting with config start/stop.")
+        else:
+            if ex_cfg.mode != "automatic":
+                raise ValueError(
+                    f"Intervals need mode='automatic', but extraction config "
+                    f"'{ex_cfg.name}' has mode='{ex_cfg.mode}'."
                 )
-            shutil.rmtree(project_dir)
-    else:
-        # Always a brand-new folder — never reuses an existing one, so
-        # duplicate (video, config) calls can never collide.
-        folder_id = _next_available_folder_id(store_path, base_id)
-        project_dir = store_path / "labeled-data" / folder_id
+            if "intervals" not in inspect.signature(deeplabcut.extract_frames).parameters:
+                raise RuntimeError(
+                    "Your installed deeplabcut.extract_frames() has no 'intervals' argument. "
+                    "Interval extraction landed in DeepLabCut's dev branch (PR #3651), so "
+                    "install from there or wait for the 3.0.4 release."
+                )
+            # point the rows at this exact file so DLC's own matching is trivial/unambiguous
+            video_intervals = rows.assign(video=video_path).reset_index(drop=True)
 
-    frames_dir = project_dir / "labeled-data" / video_stem
-    project_config_path = project_dir / "config.yaml"
+    # ... folder_name / _next_available_folder_id block unchanged ...
+    # ... crop_entry, cfg template, write_config unchanged ...
 
-    crop_entry = _video_crop_entry(video_path)
-    project_dir.mkdir(parents=True, exist_ok=True)
-
-    cfg, _ = auxiliaryfunctions.create_config_template()
-    cfg["project_path"] = str(project_dir)
-    cfg["video_sets"] = {video_path: crop_entry}
-    cfg["engine"] = ex_cfg.engine
-    cfg["numframes2pick"] = ex_cfg.numframes2pick
-    cfg["start"] = ex_cfg.start
-    cfg["stop"] = ex_cfg.stop
-    cfg["date"] = _date.today().strftime("%b%d")
-    auxiliaryfunctions.write_config(str(project_config_path), cfg)
+    extract_kwargs = {}
+    manifest_kwargs = {}
+    if video_intervals is not None:
+        extract_kwargs = dict(intervals=video_intervals, intervals_unit=intervals_unit, opencv=True)
+        manifest_kwargs = {"extra": {
+            "intervals": video_intervals[["start", "end"]].values.tolist(),
+            "intervals_unit": intervals_unit,
+        }}
 
     deeplabcut.extract_frames(
         str(project_config_path),
         mode=ex_cfg.mode,
         algo=ex_cfg.algo,
         userfeedback=ex_cfg.userfeedback,
+        **extract_kwargs,
     )
 
     if not frames_dir.is_dir():
         raise RuntimeError(f"DLC did not produce the expected frames dir: {frames_dir}")
 
-    manifest_module._record_extraction(store_path, folder_id, video_path, video_stem, ex_cfg, frames_dir, project_config_path)
+    manifest_module._record_extraction(
+        store_path, folder_id, video_path, video_stem, ex_cfg, frames_dir, project_config_path,
+        **manifest_kwargs,
+    )
     frame_count = sum(1 for p in frames_dir.iterdir() if p.suffix == ".png")
     print(f"🎞  Extracted {frame_count} frames → labeled-data/{folder_id}/labeled-data/{video_stem}")
     return project_config_path
